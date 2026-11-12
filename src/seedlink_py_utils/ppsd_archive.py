@@ -31,7 +31,9 @@ headless (``seedlink-py-ppsd-archive``) tools paint identical
 histograms, coverage strips, and NLNM/NHNM overlays.
 """
 
+import bisect
 import logging
+import math
 import os
 import signal
 import tempfile
@@ -50,7 +52,7 @@ from typing import Dict, List, Optional, Tuple
 # entry point that needs Agg.
 import matplotlib.pyplot as plt
 
-from obspy import UTCDateTime
+from obspy import Stream, UTCDateTime
 from obspy.signal.spectral_estimation import PPSD
 
 from .buffer import TraceBuffer, start_seedlink_worker
@@ -356,6 +358,11 @@ def _try_load_npz(
                 "will be rejected.", ppsd.id,
             )
 
+    # skip_on_gaps is stored in the NPZ, and files written before it was
+    # turned on say False. Without it add() zero-fills gaps, and the step
+    # at each gap edge shows up as broadband (mostly long-period) noise.
+    ppsd.skip_on_gaps = True
+
     if abs(ppsd.ppsd_length - expected_length) > 1e-6:
         raise RuntimeError(
             f"Existing NPZ at {path} has ppsd_length={ppsd.ppsd_length}, "
@@ -602,10 +609,42 @@ def _render_and_log(
                          prefix, ".".join(nslc), period, key, e)
 
 
-def _add_quietly(ppsd: PPSD, data, nslc) -> None:
+def _grid_pieces(ppsd: PPSD, st: Stream) -> Stream:
+    """Split ``st`` into contiguous pieces, each trimmed to start on the
+    PPSD's existing window grid.
+
+    With ``skip_on_gaps`` each piece is windowed from its own start, so
+    data resuming after a gap would otherwise open a grid offset from
+    the PSDs already held — and every later window would stay offset.
+    The grid is taken from the latest PSD starting within or before each
+    piece (the first PSD for a piece before them all): restarts leave the
+    saved history on more than one grid, and the newest one is the one
+    to continue.
+    """
+    pieces = st.copy()
+    pieces.merge(method=1)  # overlaps averaged out or masked
+    pieces = pieces.split()
+    times = ppsd.times_processed
+    if not times:
+        return pieces
+    step = ppsd.step
+    out = Stream()
+    for tr in pieces:
+        i = bisect.bisect_right(times, tr.stats.endtime)
+        anchor = times[max(i - 1, 0)]
+        k = math.ceil((tr.stats.starttime - anchor) / step - 1e-6)
+        tr.trim(starttime=anchor + k * step)
+        if tr.stats.npts:
+            out += tr
+    return out
+
+
+def _add_quietly(ppsd: PPSD, data: Stream, nslc) -> None:
     """``ppsd.add`` with the routine warnings silenced and response
     failures logged. A segment skipped for want of a response is
-    otherwise invisible."""
+    otherwise invisible. Gaps are never zero-filled: ``data`` is split
+    into grid-aligned contiguous pieces first."""
+    data = _grid_pieces(ppsd, data)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         warnings.filterwarnings(
@@ -724,6 +763,7 @@ class _Backfiller:
                 if st:
                     if ppsd is None:
                         ppsd = PPSD(st[0].stats, metadata=inventory,
+                                    skip_on_gaps=True,
                                     ppsd_length=self.cfg.ppsd_length,
                                     overlap=self.cfg.overlap)
                         masters[nslc] = ppsd
@@ -812,7 +852,7 @@ def run_ppsd_archive(cfg: PPSDArchiveConfig) -> None:
 
     # 4) Buffer + worker
     buffer_seconds = int(max(cfg.ppsd_length * 2, 7200))
-    tracebuf = TraceBuffer(buffer_seconds)
+    tracebuf = TraceBuffer(buffer_seconds, fill_gaps=False)
     logger.info("Starting SeedLink worker on %s (buffer=%ds).",
                 cfg.seedlink_server, buffer_seconds)
     start_seedlink_worker(
@@ -840,7 +880,7 @@ def run_ppsd_archive(cfg: PPSDArchiveConfig) -> None:
 
             if masters[nslc] is None:
                 masters[nslc] = PPSD(
-                    tr.stats, metadata=inventories[nslc],
+                    tr.stats, metadata=inventories[nslc], skip_on_gaps=True,
                     ppsd_length=cfg.ppsd_length, overlap=cfg.overlap,
                 )
                 logger.info(
@@ -853,8 +893,10 @@ def run_ppsd_archive(cfg: PPSDArchiveConfig) -> None:
             ppsd = masters[nslc]
 
             # Feed the rolling buffer — idempotent; already-covered
-            # slices are skipped.
-            _add_quietly(ppsd, tr, nslc)
+            # slices are skipped. The buffer keeps gaps masked, so a window
+            # spanning a gap gets no PSD (backfill retries it later)
+            # instead of a zero-filled one.
+            _add_quietly(ppsd, Stream([tr]), nslc)
 
             n_total = len(ppsd.times_processed)
             if n_total == 0:

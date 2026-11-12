@@ -133,9 +133,12 @@ built on [ObsPy](https://docs.obspy.org). Provides:
   renders three sets of PNGs per NSLC, all driven by the same master PPSD
 - Survives restarts: master PPSDs are serialized to `.npz` on every
   render cycle, reloaded on next startup
+- Gaps are never zero-filled: a PSD window that spans a telemetry gap is
+  skipped rather than computed (zero-filled gaps leave steps that show up
+  as broadband, mostly long-period, noise)
 - Optional backfill (`--backfill-days N`): fills hours with no PSD —
-  station outages, archiver downtime — from FDSN dataselect and
-  re-renders the buckets that change
+  station outages, archiver downtime, windows skipped for gaps — from
+  FDSN dataselect and re-renders the buckets that change
 - Wildcard expansion via `--expand-wildcards` (one `INFO=STREAMS` query at
   startup, same mechanism as the archiver)
 - Soft-fail per-NSLC: stations whose response can't be loaded are

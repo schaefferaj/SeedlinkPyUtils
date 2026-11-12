@@ -18,16 +18,21 @@ from obspy.clients.seedlink.slpacket import SLPacket
 class TraceBuffer:
     """Thread-safe rolling buffer of incoming SeedLink packets."""
 
-    def __init__(self, buffer_seconds: int, no_clock: bool = False):
+    def __init__(self, buffer_seconds: int, no_clock: bool = False,
+                 fill_gaps: bool = True):
         self.buffer_seconds = buffer_seconds
         self.no_clock = no_clock
+        # Viewers want a continuous trace to draw, so gaps are zero-filled.
+        # The PPSD archiver passes False: gaps stay masked, and the caller
+        # splits the trace so no PSD window ever spans a gap.
+        self._fill_value = 0 if fill_gaps else None
         self._stream = Stream()
         self._lock = threading.Lock()
 
     def append(self, trace):
         with self._lock:
             self._stream += trace
-            self._stream.merge(method=1, fill_value=0)
+            self._stream.merge(method=1, fill_value=self._fill_value)
             if self.no_clock:
                 latest_end = max(tr.stats.endtime for tr in self._stream)
                 cutoff = latest_end - self.buffer_seconds
