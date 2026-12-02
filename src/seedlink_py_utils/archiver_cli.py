@@ -50,6 +50,15 @@ def build_parser():
                       help="Path to the SeedLink state file "
                            "(enables resume on restart).")
 
+    # ---- Retention --------------------------------------------------------
+    g_ret = p.add_argument_group("Retention")
+    g_ret.add_argument("--keep-days", type=int, default=None,
+                       help="Delete day files of the subscribed streams once\n"
+                            "their day ended more than N days ago (UTC), at\n"
+                            "startup and every hour: 30 keeps today and the 30\n"
+                            "days before it. Minimum 1. Other streams' files in\n"
+                            "the archive are never touched (default: keep all).")
+
     # ---- Time window (replay / dial-up) ----------------------------------
     g_time = p.add_argument_group("Time window (replay from server buffer)")
     g_time.add_argument("--begin-time",
@@ -123,6 +132,9 @@ def main(argv=None):
         level=getattr(logging, args.log_level),
     )
 
+    if args.keep_days is not None and args.keep_days < 1:
+        raise SystemExit(f"--keep-days must be at least 1 (got {args.keep_days}).")
+
     monitor_config = None
     if args.monitor or args.webhook:
         if args.monitor_interval >= args.stale_timeout:
@@ -150,6 +162,7 @@ def main(argv=None):
         max_reconnects=args.max_reconnects,
         expand_wildcards=args.expand_wildcards,
         monitor_config=monitor_config,
+        keep_days=args.keep_days,
     )
 
 

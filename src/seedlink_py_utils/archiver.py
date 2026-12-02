@@ -4,6 +4,9 @@ Uses the lower-level ``SLClient`` so a state file can be maintained: on
 restart, the client sends the last sequence number it saw to the server
 and the server backfills anything it still has buffered. This makes the
 archiver resilient to short network outages and process restarts.
+
+With ``keep_days`` the archiver also deletes its own day files once they are
+older than that, at startup and then every ``prune_interval`` seconds.
 """
 
 import logging
@@ -18,7 +21,7 @@ from obspy.clients.seedlink.slpacket import SLPacket
 
 from .info import expand_all_wildcards, expand_stream_wildcards
 from .monitor import MonitorConfig, StaleWatcher
-from .sds import ensure_sds_dir, sds_path
+from .sds import ensure_sds_dir, prune_sds, sds_path
 
 
 # Module-level logger; the CLI configures handlers on the
@@ -72,7 +75,10 @@ class SDSArchiver(SLClient):
 
     def __init__(self, archive_root: str, state_file: Optional[str] = None,
                  state_save_interval: float = 60.0,
-                 watcher: Optional[StaleWatcher] = None):
+                 watcher: Optional[StaleWatcher] = None,
+                 keep_days: Optional[int] = None,
+                 prune_streams: Optional[List[str]] = None,
+                 prune_interval: float = 3600.0):
         super().__init__()
         self.archive_root = archive_root
         self.state_file = state_file
@@ -83,6 +89,10 @@ class SDSArchiver(SLClient):
         self._last_heartbeat = time.time()
         self._heartbeat_interval = 60.0  # seconds between INFO lines
         self._save_state_fail_count = 0
+        self.keep_days = keep_days
+        self.prune_streams = prune_streams
+        self.prune_interval = prune_interval
+        self._last_prune = time.time()
 
     def packet_handler(self, count, slpack):
         """Called by SLClient for every packet. Writes miniSEED to SDS."""
@@ -136,6 +146,10 @@ class SDSArchiver(SLClient):
             self._last_state_save = now
             self._save_state_once()
 
+        if self.keep_days and (now - self._last_prune) >= self.prune_interval:
+            self._last_prune = now
+            self.prune()
+
         # Heartbeat
         if (now - self._last_heartbeat) >= self._heartbeat_interval:
             log.info(
@@ -145,6 +159,16 @@ class SDSArchiver(SLClient):
             self._last_heartbeat = now
 
         return False  # keep running
+
+    def prune(self):
+        """Delete this archiver's day files older than ``keep_days`` (never fatal)."""
+        try:
+            removed = prune_sds(self.archive_root, self.keep_days, self.prune_streams)
+        except Exception as e:
+            log.error(f"Pruning {self.archive_root} failed: {e}")
+            return
+        if removed:
+            log.info(f"Pruned {len(removed)} day file(s) older than {self.keep_days} day(s).")
 
     def _save_state_once(self):
         """Call ``slconn.save_state`` and emit log lines that won't spam if the
@@ -191,6 +215,8 @@ def run_archiver(
     max_reconnects: Optional[int] = None,
     expand_wildcards: bool = False,
     monitor_config: Optional[MonitorConfig] = None,
+    keep_days: Optional[int] = None,
+    prune_interval: float = 3600.0,
 ):
     """Run the SeedLink-to-SDS archiver with automatic reconnection.
 
@@ -225,7 +251,17 @@ def run_archiver(
         ``stale_timeout``. With ``exit_on_all_stale`` the archiver exits
         with status 2 when every registered NSLC is stale, intended to pair
         with a systemd ``Restart=on-failure`` policy.
+    keep_days : int, optional
+        If set (at least 1), delete day files of the subscribed streams once
+        their day ended more than ``keep_days`` days before today (UTC), at
+        startup and every ``prune_interval`` seconds. Only files matching
+        ``streams`` are deleted, so other writers' files in a shared archive
+        are kept. None (default) never deletes anything.
+    prune_interval : float
+        Seconds between prune passes when ``keep_days`` is set.
     """
+    if keep_days is not None and keep_days < 1:
+        raise ValueError(f"keep_days must be at least 1, got {keep_days}")
     os.makedirs(archive_root, exist_ok=True)
     if expand_wildcards:
         original_count = len(streams)
@@ -238,6 +274,8 @@ def run_archiver(
     log.info(f"Archive root:       {archive_root}")
     if state_file:
         log.info(f"State file:         {state_file}")
+    if keep_days:
+        log.info(f"Keep days:          {keep_days} (prune every {prune_interval:.0f}s)")
 
     # --- Optional stale-stream watcher ---------------------------------
     # The monitor needs concrete NSLCs to pre-register. The archiver's
@@ -285,7 +323,12 @@ def run_archiver(
                 archive_root=archive_root,
                 state_file=state_file,
                 watcher=watcher,
+                keep_days=keep_days,
+                prune_streams=streams,
+                prune_interval=prune_interval,
             )
+            if keep_days and attempt == 1:
+                client.prune()
             client.slconn.set_sl_address(server)
             # ObsPy bug workaround: SeedLinkConnection.save_state/recover_state
             # take a `statefile` parameter in their signature but internally

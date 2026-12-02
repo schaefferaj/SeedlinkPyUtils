@@ -77,6 +77,8 @@ built on [ObsPy](https://docs.obspy.org). Provides:
   natively, and in NET/STA via `--expand-wildcards` (one extra INFO=STREAMS query)
 - Writes standard SDS layout: one file per day per channel, appended in real time
 - Writes raw miniSEED records byte-identically (no round-trip through numpy)
+- Optional retention (`--keep-days N`): deletes its own streams' day files once they
+  are older than N days, at startup and hourly
 - Automatic reconnection with configurable backoff
 - Rotating log file (10 MB × 5 backups) with console heartbeat
 - Optional per-NSLC stale-stream watchdog (`--monitor`) with log + Slack-webhook
@@ -385,6 +387,25 @@ expand it as a filename glob.
 
 One file per NSLC per day, appended as packets arrive. This is the standard SeisComP /
 SLarchive layout and is readable by ObsPy's `SDSClient` and most SEED-aware tools.
+
+**Retention (`--keep-days N`).** By default nothing is ever deleted. With
+`--keep-days N` the archiver deletes day files whose day ended more than N days
+before today (UTC), once at startup and then every hour: `--keep-days 30` keeps
+today and the 30 days before it. The minimum is 1, so today's file and
+yesterday's (which can still receive late packets) are never touched. Only files
+of the subscribed streams are deleted — matched against the stream specs,
+wildcards included — so other writers' files in a shared archive are kept, as is
+anything that isn't an SDS day file in its proper directory. Directories left
+empty are removed (never the archive root itself). A replay (`--begin-time`)
+older than N days is written and then deleted at the next pass, so leave
+`--keep-days` off for replays. The same pass is available from Python as
+`seedlink_py_utils.sds.prune_sds(root, keep_days, streams, dry_run=True)`.
+
+```bash
+seedlink-py-archiver PQ.VMLP.00.HH? PQ.VMPC..HH? \
+    --archive /data/sds --state-file /var/lib/slarchiver/state.txt \
+    --keep-days 30
+```
 
 **Monitoring (`--monitor`).** The archiver has an optional in-process
 stale-stream watchdog. When enabled, it tracks per-NSLC packet arrivals and
@@ -838,6 +859,7 @@ run_archiver(
     streams=["CN.PGC..HH?", "CN.NLLB..HH?"],
     archive_root="/data/sds",
     state_file="/var/lib/slarchiver/state.txt",
+    keep_days=30,                            # optional retention; None keeps all
     monitor_config=MonitorConfig(            # optional
         stale_timeout=300,
         webhook_url="https://hooks.slack.com/services/...",
